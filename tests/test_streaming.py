@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import json
 import ssl
 import time
 import socket
@@ -17,7 +18,7 @@ import httpx2
 import pytest
 
 from openai import OpenAI, AsyncOpenAI, APITimeoutError, APIConnectionError, DefaultAioHttpClient
-from openai._streaming import Stream, AsyncStream, ServerSentEvent
+from openai._streaming import Stream, AsyncStream, SSEDecoder, ServerSentEvent
 
 
 @pytest.fixture(
@@ -616,3 +617,30 @@ def make_event_iterator(
     return AsyncStream(
         cast_to=object, client=async_client, response=httpx2.Response(200, content=to_aiter(content))
     )._iter_events()
+
+
+class TestSSEDecoderLeadingBOM:
+    def test_strips_bom_at_start_of_first_chunk(self) -> None:
+        events = list(SSEDecoder().iter_bytes(iter([b'\xef\xbb\xbfdata: {"ok":true}\n\n'])))
+        assert [json.loads(event.data) for event in events] == [{"ok": True}]
+
+    def test_strips_bom_split_across_chunks(self) -> None:
+        chunks = [b"\xef", b"\xbb", b'\xbfdata: {"ok":true}\n\n']
+        events = list(SSEDecoder().iter_bytes(iter(chunks)))
+        assert [json.loads(event.data) for event in events] == [{"ok": True}]
+
+    async def test_strips_bom_on_async_iterator(self) -> None:
+        async def chunks() -> AsyncIterator[bytes]:
+            yield b"\xef\xbb"
+            yield b'\xbfdata: {"ok":true}\n\n'
+
+        events = [event async for event in SSEDecoder().aiter_bytes(chunks())]
+        assert [json.loads(event.data) for event in events] == [{"ok": True}]
+
+    def test_keeps_bom_that_appears_inside_later_data(self) -> None:
+        events = list(SSEDecoder().iter_bytes(iter([b"data: first\n\ndata: \xef\xbb\xbfsecond\n\n"])))
+        assert [event.data for event in events] == ["first", "\ufeffsecond"]
+
+    def test_leaves_streams_without_a_bom_unchanged(self) -> None:
+        events = list(SSEDecoder().iter_bytes(iter([b"data: one\n\ndata: two\n\n"])))
+        assert [event.data for event in events] == ["one", "two"]

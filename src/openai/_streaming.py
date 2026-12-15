@@ -343,6 +343,56 @@ class _SSELineDecoder:
             yield line
 
 
+_UTF8_BOM = b"\xef\xbb\xbf"
+
+
+def _strip_leading_bom(chunks: Iterator[bytes]) -> Iterator[bytes]:
+    """Drop a single UTF-8 BOM at the very start of the stream.
+
+    The BOM may arrive split across chunks, so buffer only until the first three
+    bytes decide it. BOM characters anywhere else in the stream are data and are
+    left untouched.
+    """
+    pending = b""
+    decided = False
+    for chunk in chunks:
+        if decided:
+            yield chunk
+            continue
+        pending += chunk
+        if len(pending) < len(_UTF8_BOM) and _UTF8_BOM.startswith(pending):
+            continue
+        decided = True
+        if pending.startswith(_UTF8_BOM):
+            pending = pending[len(_UTF8_BOM) :]
+        if pending:
+            yield pending
+        pending = b""
+    if not decided and pending:
+        yield pending
+
+
+async def _astrip_leading_bom(chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+    """Async counterpart of `_strip_leading_bom`."""
+    pending = b""
+    decided = False
+    async for chunk in chunks:
+        if decided:
+            yield chunk
+            continue
+        pending += chunk
+        if len(pending) < len(_UTF8_BOM) and _UTF8_BOM.startswith(pending):
+            continue
+        decided = True
+        if pending.startswith(_UTF8_BOM):
+            pending = pending[len(_UTF8_BOM) :]
+        if pending:
+            yield pending
+        pending = b""
+    if not decided and pending:
+        yield pending
+
+
 class SSEDecoder:
     """Decode SSE incrementally without imposing a line or event size limit."""
 
@@ -370,7 +420,7 @@ class SSEDecoder:
         """Given raw binary data, yield every event encountered."""
         decoder = _SSELineDecoder()
         try:
-            for chunk in iterator:
+            for chunk in _strip_leading_bom(iterator):
                 yield from self._decode_lines(decoder.feed(chunk))
             yield from self._decode_lines(decoder.finish())
         finally:
@@ -380,7 +430,7 @@ class SSEDecoder:
         """Given async raw binary data, yield every event encountered."""
         decoder = _SSELineDecoder()
         try:
-            async for chunk in iterator:
+            async for chunk in _astrip_leading_bom(iterator):
                 for sse in self._decode_lines(decoder.feed(chunk)):
                     yield sse
             for sse in self._decode_lines(decoder.finish()):
